@@ -52,6 +52,11 @@
 // Both of these are prime numbers
 #define RANDOM_CONSTANT     0x3b9a73c9
 #define RANDOM_INCREMENT    0x2f09
+// Scrambler v1 (Ar nosurge) is structurally identical to v2 but swaps both of
+// the above for another pair of primes. This, along with a header that reads
+// version 1 with a zero working_size, is the whole of the v1 difference.
+#define RANDOM_CONSTANT_V1  0x3b9a728b
+#define RANDOM_INCREMENT_V1 0x2fa5
 #define MB                  (1024 * 1024)
 
 // For Sophie's GrowData.xml.e
@@ -73,6 +78,8 @@ typedef struct {
 // Bitmap list prime numbers below a specific value
 static uint8_t* prime_list = NULL;
 static uint32_t random_seed[2];
+static uint32_t random_constant = RANDOM_CONSTANT;
+static uint32_t random_increment = RANDOM_INCREMENT;
 // TODO: Use endianness handling from util.[h/c]
 static bool is_big_endian = true;
 #define getdata16(x) (is_big_endian ? getbe16(x) : getle16(x))
@@ -83,21 +90,29 @@ static bool is_big_endian = true;
 /*
  * Helper functions to generate predictible semirandom numbers
  */
+
+// different between v1 and after
+static __inline void set_random_primes(uint32_t version)
+{
+    random_constant = (version == 1) ? RANDOM_CONSTANT_V1 : RANDOM_CONSTANT;
+    random_increment = (version == 1) ? RANDOM_INCREMENT_V1 : RANDOM_INCREMENT;
+}
+
 static __inline void init_random(uint32_t r0, uint32_t r1)
 {
-    random_seed[0] = RANDOM_CONSTANT + r0;
+    random_seed[0] = random_constant + r0;
     random_seed[1] = r1;
 }
 
 static __inline uint16_t get_random_u15(void)
 {
-    random_seed[1] = random_seed[0] * random_seed[1] + RANDOM_INCREMENT;
+    random_seed[1] = random_seed[0] * random_seed[1] + random_increment;
     return (random_seed[1] >> 16) & 0x7fff;
 }
 
 static __inline uint16_t get_random_u16(void)
 {
-    random_seed[1] = random_seed[0] * random_seed[1] + RANDOM_INCREMENT;
+    random_seed[1] = random_seed[0] * random_seed[1] + random_increment;
     return random_seed[1] >> 16;
 }
 
@@ -433,14 +448,14 @@ static uint32_t glaze(uint8_t* src, uint32_t src_size, uint8_t** dst)
     // Of course, this means the resulting file won't be compressed in the slightest.
     // But we don't really care about that for modding, do we?...
 
-    // Because we're exclusively working with blocks of [14-270] bytes for our
+    // Because we're exclusively working with blocks of [14-269] bytes for our
     // "compression" shortcut, we can't handle files that are smaller than 14 bytes...
     if (src_size < 14) {
         fprintf(stderr, "ERROR: Cannot 'compress' files that are smaller than 14 bytes)\n");
         return 0;
     }
 
-    bool short_last_block = (src_size % 256 <= 14);
+    bool short_last_block = ((src_size % 256) != 0) && ((src_size % 256) < 14);
     uint32_t num_blocks = ((src_size + 255) / 256);
     if (short_last_block)
         num_blocks--;
@@ -546,7 +561,7 @@ static bool scramble(uint8_t* payload, uint32_t payload_size, char* path, seed_d
     adler_sum = adler32(payload, payload_size);
 
     // Optionally scramble the beginning of the file
-    if (version == 2) {
+    if (version != 3) {
         init_random(adler_sum, seeds->main[2]);
         if (!bit_scrambler(main_payload, min(payload_size, 0x800), 0x80, false))
             goto out;
@@ -556,6 +571,7 @@ static bool scramble(uint8_t* payload, uint32_t payload_size, char* path, seed_d
     checksum[0] = checksum_sub(main_payload, payload_size);
     checksum[1] = checksum_xor(main_payload, payload_size);
     switch (version) {
+    case 1:
     case 2:
 #if !defined(VALIDATE_CHECKSUM)
         checksum[2] = adler_sum;
@@ -592,7 +608,7 @@ static bool scramble(uint8_t* payload, uint32_t payload_size, char* path, seed_d
         goto out;
 
     // Apply optional extra scrambling to the end of the file
-    if (version == 2) {
+    if (version != 3) {
         init_random(0, seeds->main[0]);
         uint8_t* chunk = &main_payload[main_payload_size - min(main_payload_size, 0x800)];
         if (!bit_scrambler(chunk, min(main_payload_size, 0x800), 0x100, false))
@@ -601,7 +617,8 @@ static bool scramble(uint8_t* payload, uint32_t payload_size, char* path, seed_d
 
     // Populate the header data
     setdata32(buf, version);
-    setdata32(&buf[4], working_size);
+    // v1 files always carry a zero working_size
+    setdata32(&buf[4], (version == 1) ? 0 : working_size);
 
     if (!write_file(buf, main_payload_size + E_HEADER_SIZE, path, true))
         goto out;
@@ -621,7 +638,7 @@ static uint32_t unscramble(uint8_t* payload, uint32_t payload_size, seed_data* s
         version >>= 24;
         is_big_endian = false;
     }
-    if ((version != 2) && (version != 3)) {
+    if ((version != 1) && (version != 2) && (version != 3)) {
         fprintf(stderr, "ERROR: Unsupported encoding version: 0x%08x\n", version);
         return 0;
     }
@@ -629,8 +646,10 @@ static uint32_t unscramble(uint8_t* payload, uint32_t payload_size, seed_data* s
         fprintf(stderr, "WARNING: Expected scrambler v%d file but got scrambler v%d\n",
             expected_version, version);
     }
+    set_random_primes(version);
     *working_size = getdata32(&payload[4]);
-    if ((*working_size == 0) || (*working_size > 256 * MB)) {
+    // v1 always stores a zero working_size: it is recomputed from the Glaze stream below
+    if ((version != 1) && ((*working_size == 0) || (*working_size > 256 * MB))) {
         fprintf(stderr, "ERROR: Unexpected working size: 0x%08x\n", *working_size);
         return 0;
     }
@@ -638,7 +657,7 @@ static uint32_t unscramble(uint8_t* payload, uint32_t payload_size, seed_data* s
     payload_size -= E_HEADER_SIZE;
 
     // Revert the optional bit scrambling applied to the end of the file
-    if (version == 2) {
+    if (version != 3) {
         uint8_t* chunk = &payload[payload_size - min(payload_size, 0x800)];
         init_random(0, seeds->main[0]);
         if (!bit_scrambler(chunk, min(payload_size, 0x800), 0x100, true))
@@ -695,10 +714,19 @@ static uint32_t unscramble(uint8_t* payload, uint32_t payload_size, seed_data* s
         payload[payload_size + i] = 0;
 
     // Revert the optional bit scrambling applied to the start of the file
-    if (version == 2) {
+    if (version != 3) {
         init_random(checksum[2], seeds->main[2]);
         if (!bit_scrambler(payload, min(payload_size, 0x800), 0x80, true))
             return 0;
+    }
+
+    // v1 no working size, so derive it same as Glaze
+    if (version == 1) {
+        *working_size = max(getdata32(payload), payload_size + getdata32(&payload[2 * sizeof(uint32_t)]));
+        if ((*working_size == 0) || (*working_size > 256 * MB)) {
+            fprintf(stderr, "ERROR: Unexpected working size: 0x%08x\n", *working_size);
+            return 0;
+        }
     }
 
     return payload_size;

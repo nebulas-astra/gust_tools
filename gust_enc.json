@@ -144,10 +144,10 @@
             ],
             "fence": 0x0a31
         },
-        {
-            "id": "ANP",
-            "name": "Ar nosurge Plus: Ode to an Unborn Star",
-            "version": 2,
+        {   // for original PS3 version, Plus, and DX
+            "id": "ANS",
+            "name": "Ar nosurge: Ode to an Unborn Star",
+            "version": 1,
             "main": [
                 0x630d,
                 0xc9df,
